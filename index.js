@@ -2,11 +2,13 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  getAggregateVotesInPollMessage
 } = require("@whiskeysockets/baileys");
 
 const pino = require("pino");
 const fs = require("fs");
+const path = require("path");
 
 const PHONE_NUMBER = process.env.PHONE_NUMBER;
 const AUTH_FOLDER = process.env.AUTH_FOLDER || "./auth";
@@ -17,10 +19,30 @@ if (!fs.existsSync(AUTH_FOLDER)) {
 
 let sock;
 const games = new Map();
+const pendingSelections = new Map();
+const testSelections = new Map();
 
 function cleanJid(jid) {
   if (!jid) return null;
-  return jid.split(":")[0] + "@s.whatsapp.net";
+  const [user, server] = jid.split("@");
+  if (!user || !server) return null;
+  return `${user.split(":")[0]}@${server}`;
+}
+
+function getRealJid(msg) {
+  const candidates = [
+    msg.key.participantAlt,
+    msg.key.participantPn,
+    msg.key.remoteJidAlt,
+    msg.key.participant,
+    msg.key.remoteJid
+  ];
+
+  const realJid = candidates.find(
+    jid => jid && jid.endsWith("@s.whatsapp.net")
+  );
+
+  return cleanJid(realJid);
 }
 
 function number(jid) {
@@ -44,7 +66,12 @@ function alivePlayers(game) {
 }
 
 function isWolf(player) {
-  return ["wolf_killer", "wolf_silencer", "wolf_drunk"].includes(player.role);
+  return [
+    "wolf_killer",
+    "wolf_silencer",
+    "wolf_drunk",
+    "wolf_normal"
+  ].includes(player.role);
 }
 
 function roleName(role) {
@@ -52,13 +79,63 @@ function roleName(role) {
     wolf_killer: "🐺 الذيب القاتل",
     wolf_silencer: "🤐 الذيب المسكّت",
     wolf_drunk: "🍺 الذيب السكران",
+    wolf_normal: "🐺 ذيب عادي",
     seer: "🔮 عرّافة",
     guard: "🛡️ حارس",
     witch: "🧪 ساحرة",
     hunter: "🏹 صياد",
     cupid: "💘 كيوبيد",
+    mayor: "👑 العمدة",
+    elder: "👴 الشيخ",
+    knight: "⚔️ الفارس",
     villager: "👨‍🌾 قروي"
   }[role];
+}
+
+function roleImage(role) {
+  if (role === "wolf_normal") return "wolf_killer.jpg";
+  return `${role}.jpg`;
+}
+
+const roleDescriptions = {
+  wolf_killer: "🐺 *الذيب القاتل*\n\nأنت مع فريق الذياب. كل ليلة غادي تختار لاعب باش تقتلو.",
+  wolf_silencer: "🤐 *الذيب المسكّت*\n\nأنت مع فريق الذياب. كل ليلة غادي تختار لاعب باش تسكّتو، وما يقدرش يصوّت فالنهار اللي بعدو.",
+  wolf_drunk: "🍺 *الذيب السكران*\n\nأنت مع فريق الذياب، ولكنك سكران دابا. إلا مات الذيب القاتل ولا الذيب المسكّت، غادي تفيق وتاخد بلاصتو.",
+  wolf_normal: "🐺 *ذيب عادي*\n\nأنت مع فريق الذياب. ما عندك حتى قدرة خاصة فالليل، ولكن غادي تعاون الذياب فگروب الذياب وفالهضرة مع القرية.",
+  seer: "🔮 *العرافة*\n\nكل ليلة تقدر تعرف الدور الحقيقي ديال لاعب واحد.",
+  guard: "🛡️ *الحارس*\n\nكل ليلة غادي تختار لاعب باش تحميه من هجوم الذياب. تقدر تحمي حتى راسك، ولكن ما تقدرش تحمي نفس اللاعب جوج ليالي متابعين.",
+  witch: "🧪 *الساحرة*\n\nعندك جرعة حياة وجرعة موت، وكل وحدة تقدر تستعملها غير مرة وحدة فاللعبة كاملة.",
+  hunter: "🏹 *الصياد*\n\nإلا متّي ولا خرجوك بالتصويت، تقدر تضرب لاعب واحد وتقتّلو معاك.",
+  cupid: "💘 *كيوبيد*\n\nفأول ليلة غادي تختار جوج لاعبين باش يوليو عشاق. إلا مات واحد فيهم، الآخر حتى هو غادي يموت معاه.",
+  mayor: "👑 *العمدة*\n\nالتصويت ديالك كيتحسب بجوج أصوات بلاصة صوت واحد.",
+  elder: "👴 *الشيخ*\n\nعندك جوج أرواح ضد هجوم الذياب، ولكن إلا خرجوك بالتصويت غادي تموت مباشرة.",
+  knight: "⚔️ *الفارس*\n\nإلا قتلوك الذياب فالليل، الذيب القاتل غادي يموت معاك.",
+  villager: "👨‍🌾 *قروي*\n\nما عندك حتى قدرة خاصة. حاول تعرف الذياب وتصوّت عليهم قبل ما يقضيو على القرية."
+};
+
+function buildRoles(playerCount) {
+  let wolfCount = 3;
+  if (playerCount >= 15) wolfCount = 4;
+  if (playerCount >= 18) wolfCount = 5;
+
+  const roles = ["wolf_killer", "wolf_silencer", "wolf_drunk"];
+
+  while (roles.length < wolfCount) roles.push("wolf_normal");
+
+  roles.push(
+    "seer",
+    "guard",
+    "witch",
+    "hunter",
+    "cupid",
+    "mayor",
+    "elder",
+    "knight"
+  );
+
+  while (roles.length < playerCount) roles.push("villager");
+
+  return shuffle(roles);
 }
 
 function playerList(game, onlyAlive = false) {
@@ -68,24 +145,289 @@ function playerList(game, onlyAlive = false) {
     .join("\n");
 }
 
-function privateList(game, excludeJid = null) {
-  return alivePlayers(game)
-    .filter(p => p.jid !== excludeJid)
-    .map((p, i) => `${i + 1}. ${number(p.jid)}`)
-    .join("\n");
-}
-
-function getByChoice(game, choice, excludeJid = null) {
-  const list = alivePlayers(game).filter(p => p.jid !== excludeJid);
-  return list[parseInt(choice) - 1] || null;
-}
-
 async function send(jid, text, mentions = []) {
   await sock.sendMessage(jid, { text, mentions });
 }
 
+async function sendImage(jid, fileName, caption = "", mentions = []) {
+  const filePath = path.join(__dirname, "assets", fileName);
+
+  if (!fs.existsSync(filePath)) {
+    return send(jid, caption, mentions);
+  }
+
+  await sock.sendMessage(jid, {
+    image: fs.readFileSync(filePath),
+    caption,
+    mentions
+  });
+}
+
+function playerChoices(game, excludeJid = null) {
+  return alivePlayers(game)
+    .filter(player => player.jid !== excludeJid)
+    .map(player => ({
+      id: player.jid,
+      title: player.name || number(player.jid),
+      description: number(player.jid)
+    }));
+}
+
+function clearPendingForPlayer(game, playerJid) {
+  for (const [messageId, selection] of pendingSelections.entries()) {
+    if (
+      selection.gameGroupJid === game.groupJid &&
+      selection.playerJid === playerJid
+    ) {
+      pendingSelections.delete(messageId);
+    }
+  }
+}
+
+function clearPendingForGame(game) {
+  for (const [messageId, selection] of pendingSelections.entries()) {
+    if (selection.gameGroupJid === game.groupJid) {
+      pendingSelections.delete(messageId);
+    }
+  }
+}
+
+async function sendChoice(player, game, action, title, description, choices, page = 0) {
+  clearPendingForPlayer(game, player.jid);
+
+  const pageSize = 9;
+  const start = page * pageSize;
+  const pageChoices = choices.slice(start, start + pageSize);
+  const hasNextPage = start + pageSize < choices.length;
+
+  const rows = pageChoices.map(choice => ({
+    title: choice.title,
+    description: choice.description || "",
+    rowId: choice.id
+  }));
+
+  if (hasNextPage) {
+    rows.push({
+      title: "➡️ شوف اللاعبين الآخرين",
+      description: "باقي الاختيارات",
+      rowId: "__next_page__"
+    });
+  }
+
+  const sent = await sock.sendMessage(player.jid, {
+    listMessage: {
+      title,
+      description,
+      buttonText: "اختار",
+      listType: 1,
+      sections: [{ title: "الاختيارات", rows }]
+    }
+  });
+
+  pendingSelections.set(sent.key.id, {
+    gameGroupJid: game.groupJid,
+    playerJid: player.jid,
+    action,
+    title,
+    description,
+    choices,
+    page,
+    nightNumber: game.nightNumber
+  });
+}
+
+async function getMissingWolves(game) {
+  if (!game.wolfGroupJid) {
+    return game.players.filter(p => isWolf(p));
+  }
+
+  const meta = await sock.groupMetadata(game.wolfGroupJid);
+
+  const participantJids = meta.participants.flatMap(p => [
+    cleanJid(p.phoneNumber),
+    cleanJid(p.id)
+  ]).filter(Boolean);
+
+  return game.players.filter(
+    p =>
+      isWolf(p) &&
+      !participantJids.includes(p.jid) &&
+      !participantJids.includes(p.lidJid)
+  );
+}
+
+async function setWolfGroupPhoto(groupJid) {
+  try {
+    const wolfPhoto = path.join(__dirname, "assets", "wolf_group.jpg");
+
+    if (fs.existsSync(wolfPhoto)) {
+      await sock.updateProfilePicture(
+        groupJid,
+        fs.readFileSync(wolfPhoto)
+      );
+    }
+  } catch (error) {
+    console.log("Wolf group photo error:", error.message);
+  }
+}
+
+async function ensureWolfGroup(game) {
+  const wolves = game.players.filter(p => isWolf(p));
+
+  if (!game.wolfGroupJid) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const group = await sock.groupCreate(
+          "🐺 شات الذياب",
+          wolves.map(p => p.jid)
+        );
+
+        game.wolfGroupJid = group.id;
+        await setWolfGroupPhoto(group.id);
+        break;
+      } catch (error) {
+        console.log(`Wolf group create attempt ${attempt} error:`, error.message);
+
+        if (attempt < 3) {
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+      }
+    }
+  }
+
+  if (!game.wolfGroupJid) {
+    game.phase = "waiting_wolves";
+
+    await send(
+      game.groupJid,
+      "❌ ما قدرتش نصاوب گروب الذياب.\nاللعبة ما غاديش تبدا حتى يتصاوب.\n\nمول الطابلة يعاود يجرب بـ:\n.wolf retrywolves"
+    );
+
+    return false;
+  }
+
+  let missingWolves = [];
+
+  try {
+    missingWolves = await getMissingWolves(game);
+  } catch (error) {
+    console.log("Wolf group metadata error:", error.message);
+  }
+
+  if (missingWolves.length > 0) {
+    try {
+      await sock.groupParticipantsUpdate(
+        game.wolfGroupJid,
+        missingWolves.map(p => p.jid),
+        "add"
+      );
+
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      missingWolves = await getMissingWolves(game);
+    } catch (error) {
+      console.log("Add missing wolves error:", error.message);
+    }
+  }
+
+  if (missingWolves.length > 0) {
+    game.phase = "waiting_wolves";
+
+    try {
+      const inviteCode = await sock.groupInviteCode(game.wolfGroupJid);
+      const inviteLink = `https://chat.whatsapp.com/${inviteCode}`;
+
+      for (const wolf of missingWolves) {
+        await send(
+          wolf.jid,
+          `🐺 نتا من الذياب، ولكن ما قدرتش نزيدك مباشرة لگروب الذياب.\n\nدخل من هاد الرابط:\n${inviteLink}\n\nاللعبة ما غاديش تبدا حتى تدخل.`
+        );
+      }
+    } catch (error) {
+      console.log("Wolf invite error:", error.message);
+    }
+
+    await send(
+      game.groupJid,
+      "⏳ تصاوب گروب الذياب، ولكن باقي شي ذياب ما دخلوش ليه.\nصيفطت ليهم رابط الدخول فالخاص.\n\nملي يدخلو كاملين، مول الطابلة يكتب:\n.wolf checkwolves"
+    );
+
+    return false;
+  }
+
+  if (!game.wolfGroupAnnounced) {
+    game.wolfGroupAnnounced = true;
+
+    const wolfList = wolves
+      .map(p => `${mention(p.jid)} : ${roleName(p.role)}`)
+      .join("\n");
+
+    await send(
+      game.wolfGroupJid,
+      `🐺 *مرحبا بكم أيها الذياب!*\n\n${wolfList}\n\nهضرو هنا واتفقو شكون غادي تقتلو وتسكّتو كل ليلة.`,
+      wolves.map(p => p.jid)
+    );
+  }
+
+  return true;
+}
+
+async function removeDeadWolves(game, dead) {
+  if (!game.wolfGroupJid) return;
+
+  const deadWolves = dead.filter(p => isWolf(p)).map(p => p.jid);
+  if (!deadWolves.length) return;
+
+  try {
+    await sock.groupParticipantsUpdate(
+      game.wolfGroupJid,
+      deadWolves,
+      "remove"
+    );
+  } catch (error) {
+    console.log("Remove dead wolf error:", error.message);
+  }
+}
+
+async function deleteWolfGroup(game) {
+  if (!game.wolfGroupJid) return;
+
+  try {
+    const meta = await sock.groupMetadata(game.wolfGroupJid);
+    const botNumber = sock.user.id.split(":")[0].split("@")[0];
+
+    const participants = meta.participants
+      .filter(p => !p.id.startsWith(botNumber))
+      .map(p => p.id);
+
+    await send(game.wolfGroupJid, "🏁 سالات اللعبة، غادي يتمحى هاد الگروب.");
+
+    if (participants.length) {
+      await sock.groupParticipantsUpdate(
+        game.wolfGroupJid,
+        participants,
+        "remove"
+      );
+    }
+
+    await sock.groupLeave(game.wolfGroupJid);
+  } catch (error) {
+    console.log("Wolf group delete error:", error.message);
+  }
+
+  game.wolfGroupJid = null;
+}
+
 function checkWin(game) {
   const alive = alivePlayers(game);
+
+  if (
+    alive.length === 2 &&
+    alive[0].lover === alive[1].jid &&
+    alive[1].lover === alive[0].jid
+  ) {
+    return "lovers";
+  }
+
   const wolves = alive.filter(p => isWolf(p)).length;
   const villagers = alive.length - wolves;
 
@@ -96,44 +438,67 @@ function checkWin(game) {
 
 async function endGame(game, winner) {
   clearTimeout(game.timer);
+  clearPendingForGame(game);
 
   const roles = game.players
     .map(p => `${mention(p.jid)} : ${roleName(p.role)}${p.alive ? "" : " 💀"}`)
     .join("\n");
 
-  await send(
+  let title = "🐺 *ربحو الذياب!*";
+  let image = "wolves_win.jpg";
+
+  if (winner === "villagers") {
+    title = "🎉 *ربحو القرويين!*";
+    image = "villagers_win.jpg";
+  }
+
+  if (winner === "lovers") {
+    title = "💘 *ربحو العشاق!*";
+    image = "villagers_win.jpg";
+  }
+
+  await sendImage(
     game.groupJid,
-    `${winner === "villagers" ? "🎉 *ربحو القرويين!*" : "🐺 *ربحو الذياب!*"}\n\n📋 *الأدوار كانت:*\n${roles}`,
+    image,
+    `${title}\n\n📋 *الأدوار كانت:*\n${roles}`,
     game.players.map(p => p.jid)
   );
 
+  await deleteWolfGroup(game);
   games.delete(game.groupJid);
 }
 
-async function promoteDrunk(game) {
-  const drunk = game.players.find(p => p.role === "wolf_drunk" && p.alive);
-  if (!drunk) return;
+async function promoteWolves(game) {
+  for (const role of ["wolf_killer", "wolf_silencer"]) {
+    const roleAlive = game.players.some(p => p.role === role && p.alive);
+    const roleExisted = game.players.some(p => p.role === role);
 
-  const killerDead = game.players.some(p => p.role === "wolf_killer" && !p.alive);
-  const silencerDead = game.players.some(p => p.role === "wolf_silencer" && !p.alive);
+    if (roleAlive || !roleExisted) continue;
 
-  if (!killerDead && !silencerDead) return;
+    const candidate =
+      game.players.find(p => p.role === "wolf_drunk" && p.alive) ||
+      game.players.find(p => p.role === "wolf_normal" && p.alive);
 
-  if (killerDead) {
-    drunk.role = "wolf_killer";
-    await send(
-      drunk.jid,
-      "🍺 فقت من السكر! الذيب القاتل مات، ونتا وليتي الذيب القاتل.\nفالليل استعمل:\n.kill 1"
+    if (!candidate) continue;
+
+    const oldRole = candidate.role;
+    candidate.role = role;
+
+    await sendImage(
+      candidate.jid,
+      roleImage(role),
+      oldRole === "wolf_drunk"
+        ? `🍺 *فقت من السكر!*\n\nوليتي ${roleName(role)}.\nفالليل غادي توصلك لائحة باش تختار.`
+        : `🐺 *تبدل الدور ديالك!*\n\nوليتي ${roleName(role)}.\nفالليل غادي توصلك لائحة باش تختار.`
     );
-  } else {
-    drunk.role = "wolf_silencer";
+
     await send(
-      drunk.jid,
-      "🍺 فقت من السكر! الذيب المسكّت مات، ونتا وليتي الذيب المسكّت.\nفالليل استعمل:\n.silence 1"
+      game.groupJid,
+      oldRole === "wolf_drunk"
+        ? "🍺 *الذيب السكران فاق وخدا بلاصة واحد من الذياب!*"
+        : "🐺 *واحد من الذياب خدا بلاصة ذيب آخر مات!*"
     );
   }
-
-  await send(game.groupJid, "🍺 *الذيب السكران فاق وخدا بلاصة واحد من الذياب!*");
 }
 
 async function processDeaths(game, initialDead, after) {
@@ -143,14 +508,15 @@ async function processDeaths(game, initialDead, after) {
     if (player && player.alive) deadMap.set(player.jid, player);
   }
 
-  // العشاق: إلا مات واحد، الثاني كيموت معاه
   let changed = true;
+
   while (changed) {
     changed = false;
 
     for (const player of [...deadMap.values()]) {
       if (player.lover && !deadMap.has(player.lover)) {
         const lover = game.players.find(p => p.jid === player.lover);
+
         if (lover && lover.alive) {
           deadMap.set(lover.jid, lover);
           changed = true;
@@ -160,22 +526,28 @@ async function processDeaths(game, initialDead, after) {
   }
 
   const dead = [...deadMap.values()];
+
   if (dead.length === 0) {
     if (after === "day") return startDay(game);
     return startNight(game);
   }
 
-  dead.forEach(p => p.alive = false);
+  dead.forEach(p => {
+    p.alive = false;
+  });
 
-  await send(
+  await removeDeadWolves(game, dead);
+
+  await sendImage(
     game.groupJid,
+    "death.jpg",
     dead
       .map(p => `💀 مات ${mention(p.jid)}\nالدور ديالو: ${roleName(p.role)}`)
       .join("\n\n"),
     dead.map(p => p.jid)
   );
 
-  await promoteDrunk(game);
+  await promoteWolves(game);
 
   const hunter = dead.find(p => p.role === "hunter" && !game.hunterUsed);
 
@@ -190,14 +562,20 @@ async function processDeaths(game, initialDead, after) {
       [hunter.jid]
     );
 
-    await send(
-      hunter.jid,
-      `🏹 نتا الصياد ومتّي!\nختار لاعب تضربو معاك:\n\n${privateList(game)}\n\n.shoot 1`
+    await sendChoice(
+      hunter,
+      game,
+      "shoot",
+      "🏹 الصياد",
+      "اختار اللاعب اللي بغيتي تضرب معاك",
+      playerChoices(game)
     );
 
     clearTimeout(game.timer);
     game.timer = setTimeout(async () => {
       if (game.phase !== "hunter") return;
+
+      clearPendingForPlayer(game, hunter.jid);
       await send(game.groupJid, "⏰ الصياد ما اختار حتى واحد.");
       await finishAfterDeaths(game, after);
     }, 30000);
@@ -211,16 +589,18 @@ async function processDeaths(game, initialDead, after) {
 async function finishAfterDeaths(game, after) {
   const winner = checkWin(game);
   if (winner) return endGame(game, winner);
-
   if (after === "day") return startDay(game);
   return startNight(game);
 }
 
 async function startNight(game) {
+  clearPendingForGame(game);
+
   game.phase = "night";
   game.nightStage = "main";
   game.nightNumber++;
   game.silencedJid = null;
+  game.cupidFirstJid = null;
 
   game.nightActions = {
     kill: null,
@@ -232,23 +612,39 @@ async function startNight(game) {
     witchPoison: null
   };
 
-  await send(
+  await sendImage(
     game.groupJid,
+    "night.jpg",
     `🌙 *الليلة ${game.nightNumber}*\nطاح الليل على القرية...\nالأدوار الخاصة تشوف الخاص ديالها.`
   );
 
+  if (game.wolfGroupJid) {
+    await send(
+      game.wolfGroupJid,
+      `🌙 *الليلة ${game.nightNumber}*\nاتفقو هنا، ومن بعد كل واحد يختار من اللائحة اللي غادي توصلو فالخاص.`
+    );
+  }
+
   for (const player of alivePlayers(game)) {
     if (player.role === "wolf_killer") {
-      await send(
-        player.jid,
-        `🐺 نتا الذيب القاتل!\nختار شكون تقتل:\n\n${privateList(game, player.jid)}\n\n.kill 1`
+      await sendChoice(
+        player,
+        game,
+        "kill",
+        "🐺 الذيب القاتل",
+        "اختار اللاعب اللي بغيتي تقتل هاد الليلة",
+        playerChoices(game, player.jid)
       );
     }
 
     if (player.role === "wolf_silencer") {
-      await send(
-        player.jid,
-        `🤐 نتا الذيب المسكّت!\nختار شكون تسكّت غداً:\n\n${privateList(game, player.jid)}\n\n.silence 1`
+      await sendChoice(
+        player,
+        game,
+        "silence",
+        "🤐 الذيب المسكّت",
+        "اختار اللاعب اللي بغيتي تسكّت غداً",
+        playerChoices(game, player.jid)
       );
     }
 
@@ -259,24 +655,47 @@ async function startNight(game) {
       );
     }
 
-    if (player.role === "seer") {
+    if (player.role === "wolf_normal") {
       await send(
         player.jid,
-        `🔮 ختاري شكون تعرفي الدور ديالو:\n\n${privateList(game, player.jid)}\n\n.check 1`
+        "🐺 نتا ذيب عادي. هضر مع الذياب فالگروب ديالهم واتفقو على الضحية."
+      );
+    }
+
+    if (player.role === "seer") {
+      await sendChoice(
+        player,
+        game,
+        "check",
+        "🔮 العرافة",
+        "اختار اللاعب اللي بغيتي تعرف الدور ديالو",
+        playerChoices(game, player.jid)
       );
     }
 
     if (player.role === "guard") {
-      await send(
-        player.jid,
-        `🛡️ ختار شكون تحمي:\n\n${alivePlayers(game).map((p, i) => `${i + 1}. ${number(p.jid)}`).join("\n")}\n\n.protect 1`
+      const choices = playerChoices(game).filter(
+        choice => choice.id !== game.lastProtectedJid
+      );
+
+      await sendChoice(
+        player,
+        game,
+        "protect",
+        "🛡️ الحارس",
+        "اختار اللاعب اللي بغيتي تحمي هاد الليلة",
+        choices
       );
     }
 
     if (player.role === "cupid" && game.nightNumber === 1) {
-      await send(
-        player.jid,
-        `💘 نتا كيوبيد!\nختار جوج لاعبين يكونو عشاق:\n\n${alivePlayers(game).map((p, i) => `${i + 1}. ${number(p.jid)}`).join("\n")}\n\n.love 1 2`
+      await sendChoice(
+        player,
+        game,
+        "cupid_first",
+        "💘 كيوبيد",
+        "اختار العاشق الأول",
+        playerChoices(game)
       );
     }
   }
@@ -302,7 +721,13 @@ async function checkMainNightDone(game) {
   const guardDone =
     !alive.some(p => p.role === "guard") || game.nightActions.protect;
 
-  if (killerDone && silencerDone && seerDone && guardDone && game.nightActions.cupidDone) {
+  if (
+    killerDone &&
+    silencerDone &&
+    seerDone &&
+    guardDone &&
+    game.nightActions.cupidDone
+  ) {
     clearTimeout(game.timer);
     await startWitchStage(game);
   }
@@ -311,39 +736,50 @@ async function checkMainNightDone(game) {
 async function startWitchStage(game) {
   if (game.phase !== "night" || game.nightStage !== "main") return;
 
+  clearPendingForGame(game);
+  game.nightStage = "witch";
+
   const witch = alivePlayers(game).find(p => p.role === "witch");
 
   if (!witch || (!game.witchHealPotion && !game.witchPoisonPotion)) {
     return resolveNight(game);
   }
 
-  game.nightStage = "witch";
-
   const victim = game.nightActions.kill;
-  const protectedPlayer = game.nightActions.protect;
-
-  let text = "🧪 نتي الساحرة!\n\n";
-
-  if (victim && victim.jid !== protectedPlayer?.jid) {
-    text += `🐺 الذيب هجم على: ${number(victim.jid)}\n`;
-  } else {
-    text += "🐺 حتى واحد ما غادي يموت بهجوم الذيب الليلة.\n";
-  }
-
-  text += "\nالاختيارات:\n";
+  const choices = [];
 
   if (game.witchHealPotion && victim) {
-    text += ".heal = تحيي الضحية\n";
+    choices.push({
+      id: "heal",
+      title: "💚 ننقذ الضحية",
+      description: victim.name || number(victim.jid)
+    });
   }
 
   if (game.witchPoisonPotion) {
-    text += ".poison 1 = تقتلي لاعب بالسم\n";
-    text += `\nاللاعبين:\n${privateList(game, witch.jid)}\n`;
+    choices.push({
+      id: "poison",
+      title: "☠️ نقتل لاعب آخر",
+      description: "استعمال جرعة الموت"
+    });
   }
 
-  text += ".skip = ما تديري والو";
+  choices.push({
+    id: "skip",
+    title: "⏭️ ما ندير والو",
+    description: "نحتافظ بالجرعات"
+  });
 
-  await send(witch.jid, text);
+  await sendChoice(
+    witch,
+    game,
+    "witch_action",
+    "🧪 الساحرة",
+    victim
+      ? `الذياب هجمو على ${victim.name || number(victim.jid)}. شنو بغيتي تديري؟`
+      : "حتى واحد ما غادي يموت بهجوم الذياب. شنو بغيتي تديري؟",
+    choices
+  );
 
   clearTimeout(game.timer);
   game.timer = setTimeout(() => resolveNight(game), 45000);
@@ -353,14 +789,45 @@ async function resolveNight(game) {
   if (game.phase !== "night") return;
 
   game.phase = "resolving";
+  game.nightStage = null;
   clearTimeout(game.timer);
+  clearPendingForGame(game);
 
   const dead = [];
   const killed = game.nightActions.kill;
   const protectedPlayer = game.nightActions.protect;
 
-  if (killed && killed.jid !== protectedPlayer?.jid && !game.nightActions.witchHeal) {
-    dead.push(killed);
+  const wolfAttackSucceeded =
+    killed &&
+    killed.jid !== protectedPlayer?.jid &&
+    !game.nightActions.witchHeal;
+
+  if (wolfAttackSucceeded) {
+    if (killed.role === "elder" && killed.elderLives > 1) {
+      killed.elderLives--;
+
+      await send(
+        game.groupJid,
+        "👴 الذياب هجمو على الشيخ، ولكن باقي عندو روح وحدة ونجا!"
+      );
+    } else {
+      dead.push(killed);
+
+      if (killed.role === "knight") {
+        const wolfKiller = alivePlayers(game).find(
+          p => p.role === "wolf_killer"
+        );
+
+        if (wolfKiller) {
+          dead.push(wolfKiller);
+
+          await send(
+            game.groupJid,
+            "⚔️ الذياب قتلو الفارس، ولكن الفارس ضرب الذيب القاتل معاه!"
+          );
+        }
+      }
+    }
   }
 
   if (game.nightActions.witchPoison) {
@@ -369,7 +836,7 @@ async function resolveNight(game) {
 
   game.silencedJid = game.nightActions.silence?.jid || null;
 
-  await send(game.groupJid, "☀️ *طلع النهار!*");
+  await sendImage(game.groupJid, "day.jpg", "☀️ *طلع النهار!*");
 
   if (dead.length === 0) {
     await send(game.groupJid, "😴 دازت الليلة بلا حتى ضحية.");
@@ -380,8 +847,16 @@ async function resolveNight(game) {
 }
 
 async function startDay(game) {
-  game.phase = "day";
+  clearPendingForGame(game);
+
+  game.phase = "discussion";
   game.votes = new Map();
+  game.polls = [];
+  game.votesByPoll = new Map();
+  game.latestVotePoll = new Map();
+
+  clearTimeout(game.timer);
+  game.timer = null;
 
   if (game.silencedJid) {
     const silenced = game.players.find(p => p.jid === game.silencedJid);
@@ -399,9 +874,65 @@ async function startDay(game) {
 
   await send(
     game.groupJid,
-    `🗳️ *وقت التصويت!*\nناقشو وصوّتو على اللي شاكّين فيه.\n\n${playerList(game, true)}\n\nباش تصوّت:\n.vote @user\n\nعندكم 90 ثانية.`,
+    `💬 *وقت الهضرة!*\nناقشو على خاطركم، ما كاين حتى وقت محدد.\n\n${playerList(game, true)}\n\nملي تساليو الهضرة، مول الطابلة يكتب:\n.wolf vote`,
     alivePlayers(game).map(p => p.jid)
   );
+}
+
+async function startVoting(game) {
+  clearPendingForGame(game);
+
+  game.phase = "day";
+  game.votes = new Map();
+  game.polls = [];
+  game.votesByPoll = new Map();
+  game.latestVotePoll = new Map();
+
+  const alive = alivePlayers(game);
+  const chunks = [];
+
+  for (let i = 0; i < alive.length; i += 10) {
+    chunks.push(alive.slice(i, i + 10));
+  }
+
+  await sendImage(
+    game.groupJid,
+    "vote.jpg",
+    `🗳️ *بدا وقت التصويت!*\nبرك على سمية اللاعب اللي بغيتي تصوّت عليه.\nعندكم 90 ثانية.${
+      chunks.length > 1
+        ? "\nالتصويت مقسم على جوج Polls، صوّت غير فـ واحد فيهم."
+        : ""
+    }`
+  );
+
+  for (let index = 0; index < chunks.length; index++) {
+    const pollOptions = new Map();
+
+    const options = chunks[index].map(player => {
+      const label = `${player.name || number(player.jid)} (${number(player.jid)})`;
+      pollOptions.set(label, player.jid);
+      return label;
+    });
+
+    const pollMsg = await sock.sendMessage(game.groupJid, {
+      poll: {
+        name:
+          chunks.length > 1
+            ? `🗳️ شكون غادي يخرج اليوم؟ ${index + 1}/${chunks.length}`
+            : "🗳️ شكون غادي يخرج اليوم؟",
+        values: options,
+        selectableCount: 1
+      }
+    });
+
+    game.polls.push({
+      id: pollMsg.key.id,
+      message: pollMsg.message,
+      options: pollOptions
+    });
+
+    game.votesByPoll.set(pollMsg.key.id, new Map());
+  }
 
   clearTimeout(game.timer);
   game.timer = setTimeout(() => resolveDay(game), 90000);
@@ -412,6 +943,7 @@ async function resolveDay(game) {
 
   game.phase = "resolving";
   clearTimeout(game.timer);
+  clearPendingForGame(game);
 
   if (game.votes.size === 0) {
     await send(game.groupJid, "🤷 حتى واحد ما صوّت، حتى واحد ما خرج.");
@@ -420,8 +952,10 @@ async function resolveDay(game) {
 
   const counts = new Map();
 
-  for (const targetJid of game.votes.values()) {
-    counts.set(targetJid, (counts.get(targetJid) || 0) + 1);
+  for (const [voterJid, targetJid] of game.votes.entries()) {
+    const voter = game.players.find(p => p.jid === voterJid);
+    const weight = voter?.role === "mayor" ? 2 : 1;
+    counts.set(targetJid, (counts.get(targetJid) || 0) + weight);
   }
 
   let highest = 0;
@@ -452,10 +986,282 @@ async function resolveDay(game) {
   await processDeaths(game, [eliminated], "night");
 }
 
+async function handleChoice(selection, selectedId, sender) {
+  const game = games.get(selection.gameGroupJid);
+  if (!game) return;
+
+  const player = game.players.find(p => p.jid === sender);
+  if (!player) return;
+
+  if (selectedId === "__next_page__") {
+    return sendChoice(
+      player,
+      game,
+      selection.action,
+      selection.title,
+      selection.description,
+      selection.choices,
+      selection.page + 1
+    );
+  }
+
+  const nightActions = [
+    "kill",
+    "silence",
+    "check",
+    "protect",
+    "cupid_first",
+    "cupid_second",
+    "witch_action",
+    "witch_poison"
+  ];
+
+  if (
+    nightActions.includes(selection.action) &&
+    selection.nightNumber !== game.nightNumber
+  ) {
+    return;
+  }
+
+  const target = game.players.find(p => p.jid === selectedId);
+
+  if (selection.action === "kill" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+    game.nightActions.kill = target;
+    await send(sender, `🐺 اخترتي تقتل ${target.name || number(target.jid)}.`);
+    return checkMainNightDone(game);
+  }
+
+  if (selection.action === "silence" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+    game.nightActions.silence = target;
+    await send(sender, `🤐 اخترتي تسكّت ${target.name || number(target.jid)}.`);
+    return checkMainNightDone(game);
+  }
+
+  if (selection.action === "check" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+    game.nightActions.check = target;
+    await send(
+      sender,
+      `🔮 ${target.name || number(target.jid)} الدور ديالو هو: ${roleName(target.role)}`
+    );
+    return checkMainNightDone(game);
+  }
+
+  if (selection.action === "protect" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+    if (target.jid === game.lastProtectedJid) return;
+
+    game.nightActions.protect = target;
+    game.lastProtectedJid = target.jid;
+
+    await send(sender, `🛡️ اخترتي تحمي ${target.name || number(target.jid)}.`);
+    return checkMainNightDone(game);
+  }
+
+  if (selection.action === "cupid_first" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+    game.cupidFirstJid = target.jid;
+
+    return sendChoice(
+      player,
+      game,
+      "cupid_second",
+      "💘 كيوبيد",
+      "دابا اختار العاشق الثاني",
+      playerChoices(game, target.jid)
+    );
+  }
+
+  if (selection.action === "cupid_second" && game.phase === "night" && game.nightStage === "main") {
+    if (!target || !target.alive) return;
+
+    const first = game.players.find(p => p.jid === game.cupidFirstJid);
+    if (!first) return;
+
+    first.lover = target.jid;
+    target.lover = first.jid;
+    game.nightActions.cupidDone = true;
+
+    await send(
+      sender,
+      `💘 اخترتي ${first.name || number(first.jid)} و${target.name || number(target.jid)} يكونو عشاق.`
+    );
+
+    await send(
+      first.jid,
+      `💘 وليتي عاشق مع ${target.name || number(target.jid)}. إلا مات واحد فيكم، الثاني غادي يموت معاه.`
+    );
+
+    await send(
+      target.jid,
+      `💘 وليتي عاشق مع ${first.name || number(first.jid)}. إلا مات واحد فيكم، الثاني غادي يموت معاه.`
+    );
+
+    return checkMainNightDone(game);
+  }
+
+  if (selection.action === "witch_action" && game.phase === "night" && game.nightStage === "witch") {
+    if (selectedId === "heal") {
+      if (!game.witchHealPotion || !game.nightActions.kill) return;
+
+      game.witchHealPotion = false;
+      game.nightActions.witchHeal = true;
+
+      await send(sender, "💚 استعملتي جرعة الحياة.");
+      return resolveNight(game);
+    }
+
+    if (selectedId === "poison") {
+      if (!game.witchPoisonPotion) return;
+
+      return sendChoice(
+        player,
+        game,
+        "witch_poison",
+        "☠️ جرعة الموت",
+        "اختار اللاعب اللي بغيتي تقتل",
+        playerChoices(game, sender)
+      );
+    }
+
+    await send(sender, "⏭️ ما استعملتي حتى جرعة هاد الليلة.");
+    return resolveNight(game);
+  }
+
+  if (selection.action === "witch_poison" && game.phase === "night" && game.nightStage === "witch") {
+    if (!target || !target.alive) return;
+
+    game.witchPoisonPotion = false;
+    game.nightActions.witchPoison = target;
+
+    await send(sender, `☠️ اخترتي تقتل ${target.name || number(target.jid)}.`);
+    return resolveNight(game);
+  }
+
+  if (selection.action === "shoot" && game.phase === "hunter") {
+    if (!target || !target.alive) return;
+
+    clearTimeout(game.timer);
+    game.phase = "resolving";
+
+    await send(
+      game.groupJid,
+      `🏹 الصياد ضرب ${mention(target.jid)} قبل ما يموت!`,
+      [target.jid]
+    );
+
+    return processDeaths(game, [target], game.afterHunter);
+  }
+}
+
+async function sendTestChoice(sender, page = 0) {
+  const fakePlayers = Array.from({ length: 20 }, (_, i) => ({
+    id: `test_player_${i + 1}`,
+    title: `لاعب تجريبي ${i + 1}`,
+    description: `رقم اللاعب: ${i + 1}`
+  }));
+
+  const pageSize = 9;
+  const start = page * pageSize;
+  const choices = fakePlayers.slice(start, start + pageSize);
+  const hasNextPage = start + pageSize < fakePlayers.length;
+
+  const rows = choices.map(choice => ({
+    title: choice.title,
+    description: choice.description,
+    rowId: choice.id
+  }));
+
+  if (hasNextPage) {
+    rows.push({
+      title: "➡️ شوف اللاعبين الآخرين",
+      description: "باقي الاختيارات",
+      rowId: "__next_page__"
+    });
+  }
+
+  const sent = await sock.sendMessage(sender, {
+    listMessage: {
+      title: "🧪 اختبار الاختيارات",
+      description: "برك على سمية أي لاعب باش تجرب الاختيار",
+      buttonText: "اختار",
+      listType: 1,
+      sections: [{ title: "اللاعبين", rows }]
+    }
+  });
+
+  testSelections.set(sent.key.id, {
+    playerJid: sender,
+    page
+  });
+}
+
+async function testBot(sender, groupJid) {
+  await send(
+    groupJid,
+    "🧪 *بدا اختبار البوت...*\nغادي نجرب صورة الدور، الاختيارات فالخاص، التصويت، وإنشاء گروب الذياب."
+  );
+
+  let wolfGroupCreated = false;
+
+  try {
+    const testGroup = await sock.groupCreate(
+      "🐺 اختبار گروب الذياب",
+      [sender]
+    );
+
+    wolfGroupCreated = true;
+    await setWolfGroupPhoto(testGroup.id);
+
+    await send(
+      testGroup.id,
+      "✅ نجح إنشاء گروب الذياب.\nهادا غير گروب تجريبي، تقدر تمحيه من بعد."
+    );
+  } catch (error) {
+    console.log("Test wolf group error:", error.message);
+  }
+
+  await sendImage(
+    sender,
+    "wolf_killer.jpg",
+    `🧪 *اختبار صورة وشرح الدور*\n\n${roleDescriptions.wolf_killer}`
+  );
+
+  await sendTestChoice(sender, 0);
+
+  for (let part = 0; part < 2; part++) {
+    const options = Array.from(
+      { length: 10 },
+      (_, i) => `لاعب تجريبي ${part * 10 + i + 1}`
+    );
+
+    await sock.sendMessage(groupJid, {
+      poll: {
+        name: `🧪 اختبار التصويت ${part + 1}/2`,
+        values: options,
+        selectableCount: 1
+      }
+    });
+  }
+
+  await send(
+    groupJid,
+    wolfGroupCreated
+      ? "✅ *سالا الاختبار الأساسي*\n\n- تصاوب گروب الذياب التجريبي\n- تصيفطات صورة وشرح الدور فالخاص\n- تصيفطات لائحة الاختيارات فالخاص\n- تصيفط التصويت مقسم على جوج Polls\n\nدابا شوف الخاص ديالك وبرك على سمية لاعب باش تجرب الاختيار."
+      : "⚠️ *سالا الاختبار، ولكن إنشاء گروب الذياب فشل*\n\nشوف الخاص ديالك باش تجرب صورة الدور ولائحة الاختيارات، وشوف واش بانو جوج Polls ديال التصويت."
+  );
+}
+
 async function handleGroupCommand(msg, text, sender, groupJid) {
   const args = text.trim().split(/\s+/);
   const command = args[0].toLowerCase();
   const sub = args[1]?.toLowerCase();
+
+  if (command === ".wolf" && sub === "test") {
+    return testBot(sender, groupJid);
+  }
 
   if (command === ".wolf" && sub === "create") {
     if (games.has(groupJid)) {
@@ -464,14 +1270,31 @@ async function handleGroupCommand(msg, text, sender, groupJid) {
 
     games.set(groupJid, {
       groupJid,
+      wolfGroupJid: null,
+      wolfGroupAnnounced: false,
       host: sender,
       phase: "lobby",
-      players: [{ jid: sender, role: null, alive: true, lover: null }],
+      players: [
+        {
+          jid: sender,
+          lidJid: cleanJid(msg.key.participant),
+          name: msg.pushName || number(sender),
+          role: null,
+          alive: true,
+          lover: null,
+          elderLives: 2
+        }
+      ],
       votes: new Map(),
+      polls: [],
+      votesByPoll: new Map(),
+      latestVotePoll: new Map(),
       nightActions: {},
       nightStage: null,
       nightNumber: 0,
       silencedJid: null,
+      lastProtectedJid: null,
+      cupidFirstJid: null,
       witchHealPotion: true,
       witchPoisonPotion: true,
       hunterUsed: false,
@@ -481,7 +1304,7 @@ async function handleGroupCommand(msg, text, sender, groupJid) {
 
     return send(
       groupJid,
-      `🐺 *تحلّات طابلة شفتي الذيب!*\n\nمول الطابلة: ${mention(sender)}\nباش تدخل كتب:\n.wolf join\n\nخاص على الأقل 9 لاعبين، والحد هو 15.\nملي تكملو، مول الطابلة يكتب:\n.wolf start`,
+      `🐺 *تحلّات طابلة شفتي الذيب!*\n\nمول الطابلة: ${mention(sender)}\nباش تدخل كتب:\n.wolf join\n\nخاص على الأقل 12 لاعب، والحد هو 20.\nملي تكملو، مول الطابلة يكتب:\n.wolf start`,
       [sender]
     );
   }
@@ -497,15 +1320,23 @@ async function handleGroupCommand(msg, text, sender, groupJid) {
       return send(groupJid, "❌ نتا ديجا داخل فالطابلة.");
     }
 
-    if (game.players.length >= 15) {
-      return send(groupJid, "❌ الطابلة عامرة، الحد هو 15 لاعب.");
+    if (game.players.length >= 20) {
+      return send(groupJid, "❌ الطابلة عامرة، الحد هو 20 لاعب.");
     }
 
-    game.players.push({ jid: sender, role: null, alive: true, lover: null });
+    game.players.push({
+      jid: sender,
+      lidJid: cleanJid(msg.key.participant),
+      name: msg.pushName || number(sender),
+      role: null,
+      alive: true,
+      lover: null,
+      elderLives: 2
+    });
 
     return send(
       groupJid,
-      `✅ دخل ${mention(sender)} للطابلة.\n👥 اللاعبين: ${game.players.length}/15\n\n${playerList(game)}`,
+      `✅ دخل ${mention(sender)} للطابلة.\n👥 اللاعبين: ${game.players.length}/20\n\n${playerList(game)}`,
       game.players.map(p => p.jid)
     );
   }
@@ -519,281 +1350,90 @@ async function handleGroupCommand(msg, text, sender, groupJid) {
       return send(groupJid, "❌ غير مول الطابلة اللي يقدر يبدا اللعبة.");
     }
 
-    if (game.players.length < 9) {
+    if (game.players.length < 12) {
       return send(
         groupJid,
-        `❌ خاص على الأقل 9 لاعبين. دابا كاينين ${game.players.length}.`
+        `❌ خاص على الأقل 12 لاعب. دابا كاينين ${game.players.length}.`
       );
     }
 
-    const roles = [
-      "wolf_killer",
-      "wolf_silencer",
-      "wolf_drunk",
-      "seer",
-      "guard",
-      "witch",
-      "hunter",
-      "cupid"
-    ];
-
-    while (roles.length < game.players.length) {
-      roles.push("villager");
-    }
-
-    shuffle(roles);
+    const roles = buildRoles(game.players.length);
 
     game.players.forEach((player, i) => {
       player.role = roles[i];
       player.alive = true;
       player.lover = null;
+      player.elderLives = 2;
     });
 
     await send(
       groupJid,
-      `🎮 *بدات اللعبة!*\nصيفطت لكل لاعب الدور ديالو فالخاص.\n\n${playerList(game)}`,
+      `🎮 *بدات اللعبة!*\nصيفطت لكل لاعب صورة وشرح الدور ديالو فالخاص.\n\n${playerList(game)}`,
       game.players.map(p => p.jid)
     );
 
     for (const player of game.players) {
-      let extra = "";
-
-      if (player.role === "wolf_killer") {
-        extra = "\nفالليل ختار الضحية بـ .kill 1";
-      }
-
-      if (player.role === "wolf_silencer") {
-        extra = "\nفالليل سكّت لاعب بـ .silence 1، وما غاديش يقدر يصوّت فالنهار.";
-      }
-
-      if (player.role === "wolf_drunk") {
-        extra = "\nنتا سكران دابا. إلا مات الذيب القاتل ولا المسكّت، غادي تفيق وتاخد بلاصتو.";
-      }
-
-      if (player.role === "witch") {
-        extra = "\nعندك جرعة حياة وحدة وجرعة سم وحدة.";
-      }
-
-      if (player.role === "hunter") {
-        extra = "\nملي تموت، تقدر تضرب لاعب معاك.";
-      }
-
-      if (player.role === "cupid") {
-        extra = "\nفأول ليلة غادي تختار جوج عشاق.";
-      }
-
-      await send(
+      await sendImage(
         player.jid,
-        `🎭 الدور ديالك هو: *${roleName(player.role)}*${extra}\nما تقولها لحتى واحد!`
+        roleImage(player.role),
+        `🎭 *الدور ديالك*\n\n${roleDescriptions[player.role]}\n\n🤫 ما تقول الدور ديالك لحتى واحد!`
       );
     }
+
+    const wolfGroupReady = await ensureWolfGroup(game);
+    if (!wolfGroupReady) return;
 
     return startNight(game);
   }
 
-  if (command === ".wolf" && sub === "cancel") {
-    if (!game) return send(groupJid, "❌ ما كاينة حتى لعبة.");
-    if (game.host !== sender) return send(groupJid, "❌ غير مول الطابلة يقدر يلغي اللعبة.");
-
-    clearTimeout(game.timer);
-    games.delete(groupJid);
-    return send(groupJid, "🛑 تلغات اللعبة.");
-  }
-
-  if (command === ".vote") {
-    if (!game || game.phase !== "day") {
-      return send(groupJid, "❌ التصويت ما محلولش دابا.");
+  if (
+    command === ".wolf" &&
+    (sub === "checkwolves" || sub === "retrywolves")
+  ) {
+    if (!game || game.phase !== "waiting_wolves") {
+      return send(groupJid, "❌ اللعبة ما كتسناش دخول الذياب دابا.");
     }
 
-    const voter = game.players.find(p => p.jid === sender);
-
-    if (!voter || !voter.alive) {
-      return send(groupJid, "❌ غير اللاعبين اللي باقين حيين يقدرو يصوّتو.");
+    if (game.host !== sender) {
+      return send(groupJid, "❌ غير مول الطابلة يقدر يتحقق من گروب الذياب.");
     }
 
-    if (sender === game.silencedJid) {
-      return send(groupJid, "🤐 نتا مسكّت اليوم، ما تقدرش تصوّت!");
-    }
-
-    const mentioned =
-      msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
-
-    const targetJid = cleanJid(mentioned[0]);
-
-    if (!targetJid) {
-      return send(groupJid, "❌ صوّت بهاد الطريقة:\n.vote @user");
-    }
-
-    const target = game.players.find(p => p.jid === targetJid);
-
-    if (!target || !target.alive) {
-      return send(groupJid, "❌ هاد اللاعب ما داخلش ولا ديجا مات.");
-    }
-
-    if (targetJid === sender) {
-      return send(groupJid, "❌ ما تقدرش تصوّت على راسك.");
-    }
-
-    game.votes.set(sender, targetJid);
-
-    const votersCount = alivePlayers(game).filter(
-      p => p.jid !== game.silencedJid
-    ).length;
+    const wolfGroupReady = await ensureWolfGroup(game);
+    if (!wolfGroupReady) return;
 
     await send(
       groupJid,
-      `🗳️ ${mention(sender)} صوّت على ${mention(targetJid)}\nالتصويت: ${game.votes.size}/${votersCount}`,
-      [sender, targetJid]
+      "✅ الذياب كاملين دخلو لگروب الذياب. غادي تبدا اللعبة دابا."
     );
 
-    if (game.votes.size >= votersCount) {
-      await resolveDay(game);
-    }
+    return startNight(game);
   }
-}
 
-async function handlePrivateCommand(text, sender) {
-  const args = text.trim().split(/\s+/);
-  const command = args[0].toLowerCase();
-
-  for (const game of games.values()) {
-    const player = game.players.find(p => p.jid === sender);
-    if (!player) continue;
-
-    if (command === ".shoot" && game.phase === "hunter" && player.role === "hunter") {
-      const target = getByChoice(game, args[1]);
-      if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
-
-      clearTimeout(game.timer);
-      game.phase = "resolving";
-
-      await send(
-        game.groupJid,
-        `🏹 الصياد ضرب ${mention(target.jid)} قبل ما يموت!`,
-        [target.jid]
-      );
-
-      await processDeaths(game, [target], game.afterHunter);
-      return;
+  if (command === ".wolf" && sub === "vote") {
+    if (!game || game.phase !== "discussion") {
+      return send(groupJid, "❌ ما كايناش هضرة محلولة دابا.");
     }
 
-    if (!player.alive) continue;
-    if (game.phase !== "night") continue;
-
-    if (command === ".love" && player.role === "cupid" && game.nightNumber === 1) {
-      const list = alivePlayers(game);
-      const first = list[parseInt(args[1]) - 1];
-      const second = list[parseInt(args[2]) - 1];
-
-      if (!first || !second || first.jid === second.jid) {
-        return send(sender, "❌ ختار جوج أرقام مختلفين، مثال:\n.love 1 2");
-      }
-
-      first.lover = second.jid;
-      second.lover = first.jid;
-      game.nightActions.cupidDone = true;
-
-      await send(
-        sender,
-        `💘 اخترتي ${number(first.jid)} و ${number(second.jid)} يكونو عشاق.`
-      );
-
-      await send(
-        first.jid,
-        `💘 نتا وليتي عاشق مع ${number(second.jid)}. إلا مات واحد فيكم، الثاني غادي يموت معاه.`
-      );
-
-      await send(
-        second.jid,
-        `💘 نتا وليتي عاشق مع ${number(first.jid)}. إلا مات واحد فيكم، الثاني غادي يموت معاه.`
-      );
-
-      return checkMainNightDone(game);
+    if (game.host !== sender) {
+      return send(groupJid, "❌ غير مول الطابلة يقدر يبدا التصويت.");
     }
 
-    if (game.nightStage === "main") {
-      if (command === ".kill" && player.role === "wolf_killer") {
-        const target = getByChoice(game, args[1], sender);
-        if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
+    return startVoting(game);
+  }
 
-        game.nightActions.kill = target;
-        await send(sender, `🐺 غادي تقتل ${number(target.jid)} الليلة.`);
-        return checkMainNightDone(game);
-      }
+  if (command === ".wolf" && sub === "cancel") {
+    if (!game) return send(groupJid, "❌ ما كاينة حتى لعبة.");
 
-      if (command === ".silence" && player.role === "wolf_silencer") {
-        const target = getByChoice(game, args[1], sender);
-        if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
-
-        game.nightActions.silence = target;
-        await send(
-          sender,
-          `🤐 غادي تسكّت ${number(target.jid)} غداً، ما غاديش يقدر يصوّت.`
-        );
-        return checkMainNightDone(game);
-      }
-
-      if (command === ".check" && player.role === "seer") {
-        const target = getByChoice(game, args[1], sender);
-        if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
-
-        game.nightActions.check = target;
-        await send(
-          sender,
-          `🔮 ${number(target.jid)} الدور ديالو هو: ${roleName(target.role)}`
-        );
-        return checkMainNightDone(game);
-      }
-
-      if (command === ".protect" && player.role === "guard") {
-        const target = getByChoice(game, args[1]);
-        if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
-
-        game.nightActions.protect = target;
-        await send(sender, `🛡️ غادي تحمي ${number(target.jid)} الليلة.`);
-        return checkMainNightDone(game);
-      }
+    if (game.host !== sender) {
+      return send(groupJid, "❌ غير مول الطابلة يقدر يلغي اللعبة.");
     }
 
-    if (game.nightStage === "witch" && player.role === "witch") {
-      if (command === ".heal") {
-        if (!game.witchHealPotion) {
-          return send(sender, "❌ ما بقاتش عندك جرعة الحياة.");
-        }
+    clearTimeout(game.timer);
+    clearPendingForGame(game);
+    await deleteWolfGroup(game);
+    games.delete(groupJid);
 
-        if (!game.nightActions.kill) {
-          return send(sender, "❌ ما كاينة حتى ضحية تحييها.");
-        }
-
-        game.witchHealPotion = false;
-        game.nightActions.witchHeal = true;
-
-        await send(sender, "🧪 استعملتي جرعة الحياة.");
-        return resolveNight(game);
-      }
-
-      if (command === ".poison") {
-        if (!game.witchPoisonPotion) {
-          return send(sender, "❌ ما بقاتش عندك جرعة السم.");
-        }
-
-        const target = getByChoice(game, args[1], sender);
-        if (!target) return send(sender, "❌ ختار رقم صحيح من اللائحة.");
-
-        game.witchPoisonPotion = false;
-        game.nightActions.witchPoison = target;
-
-        await send(sender, `🧪 سممتي ${number(target.jid)}.`);
-        return resolveNight(game);
-      }
-
-      if (command === ".skip") {
-        await send(sender, "🧪 ما استعملتي حتى جرعة الليلة.");
-        return resolveNight(game);
-      }
-    }
-
-    break;
+    return send(groupJid, "🛑 تلغات اللعبة.");
   }
 }
 
@@ -842,27 +1482,129 @@ async function startBot() {
     }
   });
 
+  sock.ev.on("messages.update", async updates => {
+    for (const update of updates) {
+      if (!update.update?.pollUpdates) continue;
+
+      const game = games.get(update.key.remoteJid);
+      if (!game || game.phase !== "day") continue;
+
+      const poll = game.polls.find(p => p.id === update.key.id);
+      if (!poll) continue;
+
+      try {
+        const results = getAggregateVotesInPollMessage({
+          message: poll.message,
+          pollUpdates: update.update.pollUpdates
+        });
+
+        const pollVotes = new Map();
+
+        for (const result of results) {
+          const targetJid = poll.options.get(result.name);
+          if (!targetJid) continue;
+
+          for (const voterJidRaw of result.voters) {
+            const cleanedVoterJid = cleanJid(voterJidRaw);
+
+            const voter = game.players.find(
+              p =>
+                p.jid === cleanedVoterJid ||
+                p.lidJid === cleanedVoterJid
+            );
+
+            if (!voter || !voter.alive) continue;
+
+            const voterJid = voter.jid;
+
+            if (voterJid === game.silencedJid) continue;
+            if (voterJid === targetJid) continue;
+
+            pollVotes.set(voterJid, targetJid);
+            game.latestVotePoll.set(voterJid, poll.id);
+          }
+        }
+
+        game.votesByPoll.set(poll.id, pollVotes);
+        game.votes = new Map();
+
+        for (const [pollId, votes] of game.votesByPoll.entries()) {
+          for (const [voterJid, targetJid] of votes.entries()) {
+            if (game.latestVotePoll.get(voterJid) === pollId) {
+              game.votes.set(voterJid, targetJid);
+            }
+          }
+        }
+
+        const votersCount = alivePlayers(game).filter(
+          p => p.jid !== game.silencedJid
+        ).length;
+
+        if (game.votes.size >= votersCount) {
+          await resolveDay(game);
+        }
+      } catch (error) {
+        console.log("Poll vote error:", error.message);
+      }
+    }
+  });
+
   sock.ev.on("messages.upsert", async ({ messages }) => {
     const msg = messages[0];
     if (!msg.message || msg.key.fromMe) return;
 
     const remoteJid = msg.key.remoteJid;
     const isGroup = remoteJid.endsWith("@g.us");
-    const sender = cleanJid(isGroup ? msg.key.participant : remoteJid);
+    const sender = getRealJid(msg);
 
-    const text =
-      msg.message.conversation ||
-      msg.message.extendedTextMessage?.text ||
-      "";
-
-    if (!text.startsWith(".")) return;
+    if (!sender) return;
 
     try {
-      if (isGroup) {
-        await handleGroupCommand(msg, text, sender, remoteJid);
-      } else {
-        await handlePrivateCommand(text, sender);
+      const selectedRowId =
+        msg.message.listResponseMessage?.singleSelectReply?.selectedRowId;
+
+      const repliedMessageId =
+        msg.message.listResponseMessage?.contextInfo?.stanzaId;
+
+      if (selectedRowId && repliedMessageId) {
+        const testSelection = testSelections.get(repliedMessageId);
+
+        if (testSelection && testSelection.playerJid === sender) {
+          testSelections.delete(repliedMessageId);
+
+          if (selectedRowId === "__next_page__") {
+            await sendTestChoice(sender, testSelection.page + 1);
+          } else {
+            const playerNumber = selectedRowId.replace("test_player_", "");
+
+            await send(
+              sender,
+              `✅ *نجح اختبار الاختيار!*\nاخترتي: لاعب تجريبي ${playerNumber}`
+            );
+          }
+
+          return;
+        }
+
+        const selection = pendingSelections.get(repliedMessageId);
+
+        if (selection && selection.playerJid === sender) {
+          pendingSelections.delete(repliedMessageId);
+          await handleChoice(selection, selectedRowId, sender);
+        }
+
+        return;
       }
+
+      const text =
+        msg.message.conversation ||
+        msg.message.extendedTextMessage?.text ||
+        "";
+
+      if (!text.startsWith(".")) return;
+      if (!isGroup) return;
+
+      await handleGroupCommand(msg, text, sender, remoteJid);
     } catch (error) {
       console.error(error);
     }
